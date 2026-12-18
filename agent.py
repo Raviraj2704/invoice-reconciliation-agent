@@ -18,12 +18,13 @@ import time
 from pathlib import Path
 from typing import TypedDict
 
+from extract import PAUSE_SECONDS, PDF_DIR, ROOT, ExtractionError, extract_invoice, load_labels, read_pdf_text
 from langgraph.graph import END, START, StateGraph
 
 from extract import PAUSE_SECONDS, PDF_DIR, ROOT, extract_invoice, load_labels, read_pdf_text
 from matcher import match_invoice
 
-DB_PATH = ROOT / "invoice_agent.db"
+DB_PATH = ROOT / "invoice_agent.db"  
 RESULTS_PATH = ROOT / "data" / "results.csv"
 
 
@@ -106,8 +107,8 @@ def build_graph(conn, extract_fn):
     def extract_node(state):
         try:
             return {"invoice": extract_fn(state["pdf"])}
-        except Exception as err:
-            return {"error": str(err)}
+        except ExtractionError as err:  # unusable model output: a human reviews it
+            return {"error": str(err)}  
 
     def failed_node(state):
         state = {**state, "flags": ["extraction_failed"],
@@ -155,11 +156,33 @@ def build_graph(conn, extract_fn):
 
 # ---------- batch run ----------
 
-def run_batch(graph, pdfs, labels, pause=0):
+def run_batch(graph, pdfs, labels, pause=0, max_attempts=3):
     rows = []
     for pdf in pdfs:
-        final = graph.invoke({"pdf": str(pdf)})
+        final = None
+        for attempt in range(1, max_attempts + 1):
+            try:
+                final = graph.invoke({"pdf": str(pdf)})
+                break
+            except Exception as err:  # API limit or network error: wait, then try again
+                print(f"  retry {attempt}/{max_attempts} for {pdf.name}: {type(err).__name__}")
+                time.sleep(20 * attempt)
+
         label = labels[pdf.name]
+        if final is None:
+            # Still unavailable after retries: not scored, so it can't count as a model mistake
+            rows.append({
+                "file": pdf.name,
+                "expected": label["expected_outcome"],
+                "got": "not_run",
+                "flags": "",
+                "outcome_ok": False,
+                "flags_ok": False,
+                "explanation": "API unavailable after retries; not scored",
+            })
+            print(f"NOT RUN {pdf.name}: API unavailable")
+            continue
+
         expected_flags = [f for f in label["expected_flags"].split(",") if f]
         row = {
             "file": pdf.name,

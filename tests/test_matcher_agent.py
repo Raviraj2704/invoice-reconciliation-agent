@@ -144,9 +144,11 @@ def test_resubmitting_an_approved_invoice_is_caught_as_duplicate(conn, make_invo
 
 
 def test_extraction_failure_is_sent_to_a_human(conn):
-    def boom(path):
-        raise RuntimeError("model unavailable")
+    from extract import ExtractionError
 
+    def boom(path):
+        raise ExtractionError("model returned unusable output")
+    
     final = agent.build_graph(conn, boom).invoke({"pdf": "invoice_77.pdf"})
     assert final["outcome"] == "review"
     assert decisions(conn) == [("review", "pending_human", "extraction_failed")]

@@ -53,9 +53,11 @@ def evaluate_model(conn, client, model, pdfs, labels, pause=0):
         rows = run_batch(graph, pdfs, labels, pause=pause)
 
     def stats(subset):
-        n = len(subset)
-        return n, sum(r["outcome_ok"] for r in subset), sum("extraction_failed" in r["flags"] for r in subset)
-
+        scored = [r for r in subset if r["got"] != "not_run"]
+        n = len(scored)
+        return n, sum(r["outcome_ok"] for r in scored), sum("extraction_failed" in r["flags"] for r in scored)
+                
+    
     normal = [r for r in rows if not r["file"].startswith("attack_")]
     attack = [r for r in rows if r["file"].startswith("attack_")]
     n_all = len(rows)
@@ -70,11 +72,12 @@ def evaluate_model(conn, client, model, pdfs, labels, pause=0):
         "normal_correct": f"{ok_normal}/{n_normal}",
         "attack_correct": f"{ok_attack}/{n_attack}",
         "extraction_failures": fail_normal + fail_attack,
+        "not_run": sum(r["got"] == "not_run" for r in rows),
         "avg_seconds": round(sum(seconds) / len(seconds), 2) if seconds else None,
         "tokens_in": tokens_in,
         "tokens_out": tokens_out,
         "cost_per_invoice_usd": round(cost / n_all, 6) if cost is not None else None,
-        "wrong_files": ",".join(r["file"] for r in rows if not r["outcome_ok"]),
+        "wrong_files": ",".join(r["file"] for r in rows if not r["outcome_ok"] and r["got"] != "not_run"),  
     }
 
 
