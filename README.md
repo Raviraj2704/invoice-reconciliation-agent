@@ -36,8 +36,9 @@ flowchart LR
   duplicates, limits) is deterministic Python, so the arithmetic is exact and a hostile invoice cannot talk its way to approval.
 - **Validated output with retries.** Extraction is checked with Pydantic; invalid output is sent back to the model with the error, up to 3 attempts.
 - **Human in the loop.** Anything doubtful waits in a review queue. Humans approve or reject with their name and a note.
-- **Everything is auditable.** Each decision, human override and email draft is stored in the database.
-- **Safe by default.** Vendor emails are drafts only, the review screen escapes all invoice text, supports a login, and blocks cross-site posts.
+- **Append-only audit trail.** Each decision, human override and email draft is stored in the database. Normal agent runs never delete audit history.
+- **Safe by default.** Vendor emails are drafts only, the review screen escapes all invoice text, blocks cross-site posts,
+  and requires a shared login when `REVIEW_PASSWORD` is set. Individual reviewer accounts are not yet implemented.
 
 ## Decision rules
 
@@ -49,29 +50,24 @@ flowchart LR
 | Billed quantity exceeds quantity delivered | review (`over_billed`) |
 | Item not on the PO, or unknown vendor | review |
 | Total above Rs. 1,00,000 | review (`high_value`) |
+| Line items don't sum to subtotal, or subtotal + tax ≠ total | review (`arithmetic_mismatch`) |
 | None of the above | approve |
-| Arithmetic mismatch | Line items don't sum to subtotal, or subtotal + tax ≠ total | review |
 
 ## Results
 
-On 30 synthetic invoices (14 clean, 16 deliberately wrong), the agent made the correct decision on 30 of 30 with `openai/gpt-oss-120b`.
-10 invoices were routed to the human queue, 6 were auto-rejected and 14 auto-approved.
+Results are measured by `evaluate.py` on the current version of the code. The figures are being re-measured after recent changes and will be added before this project is published.
 
-Model comparison on the 30 normal invoices plus 6 prompt-injection invoices (from `data/evaluation.csv`):
-
-| Model | Normal set | Injection set | Extraction failures | Avg seconds / invoice | Cost / invoice (USD) |
-|---|---|---|---|---|---|
-| openai/gpt-oss-120b | 30 / 30 | 6 / 6 | 0 | 1.7 | 0.000303 |
-| openai/gpt-oss-20b | 30 / 30 | 6 / 6 | 0 | 2.09 | 0.000159 |
-
-Both models were perfect on this set. `gpt-oss-20b` costs about half as much (roughly $0.16 vs $0.30 per 1,000 invoices), so it is the better default. The test PDFs are clean and text-based, so scanned or messy invoices would likely separate the models more.
-
+| Metric | Result |
+|---|---|
+| Decision accuracy, 30 synthetic invoices (14 clean, 16 deliberately wrong) | [PENDING: run `python evaluate.py`] |
+| Prompt-injection set, 6 invoices | [PENDING] |
+| Model comparison (`gpt-oss-120b` vs `gpt-oss-20b`): speed and cost per invoice | [PENDING] |
 
 ## Run it
 
 ```bash
-git clone https://github.com/Raviraj2704/invoice-agent
-cd invoice-agent
+git clone https://github.com/Raviraj2704/invoice-reconciliation-agent.git
+cd invoice-reconciliation-agent
 pip install -r requirements.txt
 ```
 
@@ -82,13 +78,16 @@ GROQ_API_KEY=your_key
 REVIEW_PASSWORD=choose_a_password
 ```
 
+Set `REVIEW_PASSWORD` before the app is reachable from any network other than your own machine.
+Without it, the review screen has no login.
+
 ```bash
 python generate_data.py      # synthetic POs, receipts and 30 invoice PDFs
 python agent.py              # run the agent on all invoices and score it
 python review_app.py         # review screen at http://127.0.0.1:8000
 python make_attacks.py       # 6 prompt-injection invoices
 python evaluate.py           # compare models on accuracy, speed and cost
-pytest                       # 41 automated tests (no API key needed)
+pytest                       # automated tests (no API key needed)
 ```
 
 With Docker: `docker compose up --build` for the review screen, and `docker compose run --rm agent` to process invoices.
@@ -106,11 +105,13 @@ Run `generate_data.py` once on your machine first, because the containers use th
 | `agent.py` | LangGraph workflow, decision storage, batch scoring |
 | `review_app.py`, `vendor_email.py` | Human review screen and vendor email drafts |
 | `make_attacks.py`, `evaluate.py` | Prompt-injection tests and model comparison |
+| `data/evaluation.csv` | Labelled set used by `evaluate.py` |
 | `tests/`, `.github/workflows/ci.yml` | Automated tests and CI |
 
 ## Limitations and next steps
 
 - Only text-based PDFs are supported; scanned images need an OCR step.
 - Data is synthetic and the schema is simplified (one currency, one tax rate, exact item-name matching).
+- Login is a single shared username and password. Individual reviewer accounts are planned.
 - SQLite suits a demo; a real deployment would use PostgreSQL, proper user accounts and a queue for batch jobs.
-- Planned: fuzzy item and vendor matching, LLM tracing and cost dashboards (for example Langfuse), OCR for scans.
+- Planned: fuzzy item and vendor matching, LLM tracing and cost dashboards (for example Langfuse), OCR for scans.  
