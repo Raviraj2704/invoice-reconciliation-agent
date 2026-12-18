@@ -93,9 +93,10 @@ def test_upload_pdf_shows_decision(client_with_db, sample_pdf, monkeypatch):
         files={"file": ("invoice.pdf", sample_pdf, "application/pdf")}
     )
     assert r.status_code == 200
+    assert "Upload Error" not in r.text
+    assert "Agent decision" in r.text
     assert "TST-001" in r.text
     assert "approve" in r.text or "review" in r.text
-
 
 def test_upload_non_pdf_is_rejected(client_with_db):
     """Uploading a non-PDF should show an error."""

@@ -13,7 +13,7 @@ import secrets
 import sqlite3
 from urllib.parse import urlparse
 
-from vendor_email import draft_vendor_email  
+
 from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, Form, HTTPException, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
