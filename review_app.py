@@ -13,6 +13,7 @@ import secrets
 import sqlite3
 from urllib.parse import urlparse
 
+from vendor_email import draft_vendor_email  
 from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, Form, HTTPException, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
@@ -120,54 +121,135 @@ def get_client():
 async def upload_invoice(file: UploadFile = File(...)):
     if not file.filename.lower().endswith(".pdf"):
         return page("Upload", "<div class='card'><h2>Error</h2>Upload a PDF file only.</div><a href='/'>Back</a>")
-    
+
+    tmp_path = None
     try:
         with tempfile.NamedTemporaryFile(delete=False, suffix=".pdf") as tmp:
-            content = await file.read()
-            tmp.write(content)
+            tmp.write(await file.read())
             tmp_path = tmp.name
-        
-        from extract import read_pdf_text, extract_invoice
+
+        from pypdf import PdfReader
+        from agent import record
+        from extract import extract_invoice
         from matcher import match_invoice
-        from vendor_email import draft_vendor_email
-        
+
         client = get_client()
-        text = read_pdf_text(tmp_path)
-        inv, attempts = extract_invoice(client, text)
-        inv_dict = inv.model_dump(mode="json")
-        
+        reader = PdfReader(tmp_path)
+        pages = [p.extract_text() or "" for p in reader.pages]
+        pages = [t.strip() for t in pages if t.strip()]
+        if not pages:
+            raise ValueError("No readable text found in PDF.")
+
         conn = db()
-        match_result = match_invoice(conn, inv_dict)
-        email_draft = draft_vendor_email(
-            client, inv_dict["vendor"], "", inv_dict["invoice_number"],
-            inv_dict["po_number"], match_result["explanation"]
-        )
+        results = []
+
+        for idx, page_text in enumerate(pages, start=1):
+            source_name = f"{file.filename}#p{idx}" if len(pages) > 1 else file.filename
+            try:
+                inv, _ = extract_invoice(client, page_text)
+                inv_dict = inv.model_dump(mode="json")
+                match_result = match_invoice(conn, inv_dict)
+                outcome = match_result["outcome"]
+                decided_by = "pending_human" if outcome == "review" else "agent"
+                state = {
+                    "pdf": source_name,
+                    "invoice": inv_dict,
+                    "flags": match_result["flags"],
+                    "explanation": match_result["explanation"],
+                }
+                record(conn, state, outcome, decided_by)
+                decision_id = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+                results.append({
+                    "decision_id": decision_id,
+                    "inv": inv_dict,
+                    "outcome": outcome,
+                    "flags": match_result["flags"],
+                    "explanation": match_result["explanation"],
+                })
+            except Exception as page_err:
+                state = {
+                    "pdf": source_name,
+                    "invoice": None,
+                    "flags": ["extraction_failed"],
+                    "explanation": f"Could not extract page {idx}: {page_err}",
+                }
+                record(conn, state, "review", "pending_human")
+                decision_id = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+                results.append({
+                    "decision_id": decision_id,
+                    "inv": {"invoice_number": f"Page {idx}", "vendor": "-", "po_number": "-", "total": None},
+                    "outcome": "review",
+                    "flags": ["extraction_failed"],
+                    "explanation": state["explanation"],
+                })
+
+        # Single-invoice upload: show full detail + vendor email draft
+        if len(results) == 1:
+            r = results[0]
+            inv_dict = r["inv"]
+            vrow = conn.execute("SELECT email FROM vendors WHERE name = ?", (inv_dict["vendor"],)).fetchone()
+            vendor_email = vrow["email"] if vrow else ""
+            email_draft = draft_vendor_email(
+                client, inv_dict["vendor"], vendor_email, inv_dict["invoice_number"],
+                inv_dict["po_number"], r["explanation"]
+            )
+            conn.close()
+
+            body = (
+                f"<a href='/'>&larr; Back to queue</a>"
+                f"<h1>Invoice {esc(inv_dict['invoice_number'])}</h1>"
+                f"<div class='card'>"
+                f"<b>Vendor:</b> {esc(inv_dict['vendor'])}<br>"
+                f"<b>PO:</b> {esc(inv_dict['po_number'])}<br>"
+                f"<b>Total:</b> {money(inv_dict['total'])}<br>"
+                f"</div>"
+                f"<div class='card'><h2>Agent decision (saved to database)</h2>"
+                f"<b>Outcome:</b> {esc(r['outcome'])} {flag_tags(','.join(r['flags']))}<br>"
+                f"<p>{esc(r['explanation'])}</p>"
+                f"</div>"
+                f"<div class='card'><h2>Vendor email draft</h2>"
+                f"<b>To:</b> {esc(email_draft.get('to', 'not provided'))}<br>"
+                f"<b>Subject:</b> {esc(email_draft.get('subject'))}<br>"
+                f"<pre>{esc(email_draft.get('body'))}</pre>"
+                f"<small>Source: {esc(email_draft.get('source'))}</small></div>"
+            )
+            return page(f"Invoice {inv_dict['invoice_number']}", body)
+
         conn.close()
-        
-        Path(tmp_path).unlink()  # clean up temp file
-        
-        body = (
-            f"<a href='/'>&larr; Back</a>"
-            f"<h1>Invoice {esc(inv_dict['invoice_number'])}</h1>"
-            f"<div class='card'>"
-            f"<b>Vendor:</b> {esc(inv_dict['vendor'])}<br>"
-            f"<b>PO:</b> {esc(inv_dict['po_number'])}<br>"
-            f"<b>Total:</b> Rs. {inv_dict['total']:,.2f}<br>"
-            f"</div>"
-            f"<div class='card'><h2>Agent decision</h2>"
-            f"<b>Outcome:</b> {esc(match_result['outcome'])} {flag_tags(match_result['flags'])}<br>"
-            f"<p>{esc(match_result['explanation'])}</p>"
-            f"</div>"
-            f"<div class='card'><h2>Vendor email draft</h2>"
-            f"<b>To:</b> {esc(email_draft.get('to', 'not provided'))}<br>"
-            f"<b>Subject:</b> {esc(email_draft.get('subject'))}<br>"
-            f"<pre>{esc(email_draft.get('body'))}</pre>"
-            f"<small>Source: {esc(email_draft.get('source'))}</small></div>"
+
+        # Multi-page batch upload: show summary counts + table
+        approved = sum(1 for r in results if r["outcome"] == "approve")
+        rejected = sum(1 for r in results if r["outcome"] == "reject")
+        waiting = sum(1 for r in results if r["outcome"] == "review")
+
+        table_rows = "".join(
+            f"<tr>"
+            f"<td><a href='/review/{r['decision_id']}'>{esc(r['inv']['invoice_number'])}</a></td>"
+            f"<td>{esc(r['inv']['vendor'])}</td>"
+            f"<td>{money(r['inv']['total'])}</td>"
+            f"<td><b>{esc(r['outcome'])}</b></td>"
+            f"<td>{flag_tags(','.join(r['flags']))}</td>"
+            f"</tr>"
+            for r in results
         )
-        return page(f"Invoice {inv_dict['invoice_number']}", body)
-    
+        body = (
+            f"<a href='/'>&larr; Back to queue (see updated totals)</a>"
+            f"<h1>Batch upload complete ({len(results)} invoices)</h1>"
+            f"<div class='stats'>"
+            f"<span>Auto-approved: +{approved}</span>"
+            f"<span>Auto-rejected: +{rejected}</span>"
+            f"<span>Sent to review: +{waiting}</span>"
+            f"</div>"
+            f"<table><tr><th>Invoice</th><th>Vendor</th><th>Total</th><th>Outcome</th><th>Flags</th></tr>"
+            f"{table_rows}</table>"
+        )
+        return page("Batch upload results", body)
+
     except Exception as err:
         return page("Upload Error", f"<div class='card'><h2>Error</h2><p>{esc(str(err))}</p></div><a href='/'>Back</a>")
+    finally:
+        if tmp_path and Path(tmp_path).exists():
+            Path(tmp_path).unlink()
 
 
 @app.get("/upload-page", response_class=HTMLResponse, dependencies=AUTH)
