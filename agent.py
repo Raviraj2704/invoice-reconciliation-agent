@@ -39,13 +39,16 @@ class State(TypedDict, total=False):
 # ---------- database helpers ----------
 
 def reset_run_data(conn):
-    """Clear earlier agent results but keep the seeded 'previously processed' invoices."""
+    """Clear earlier agent results for a benchmark or test run.
+
+    audit_log is never deleted here: it is the permanent record of every decision.
+    Use this only in tests and evaluate.py, never in the normal agent run.
+    """
     conn.execute(
         "DELETE FROM invoice_lines WHERE invoice_id IN "
         "(SELECT id FROM invoices WHERE source_file != 'previously_processed')"
     )
     conn.execute("DELETE FROM decisions")
-    conn.execute("DELETE FROM audit_log")
     conn.execute("DELETE FROM invoices WHERE source_file != 'previously_processed'")
     conn.commit()
 
@@ -190,7 +193,6 @@ def print_summary(rows):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--limit", type=int, default=None)
-    parser.add_argument("--keep", action="store_true", help="do not clear earlier results first")
     args = parser.parse_args()
 
     from dotenv import load_dotenv
@@ -206,8 +208,6 @@ def main():
         return inv.model_dump(mode="json")
 
     conn = sqlite3.connect(DB_PATH)
-    if not args.keep:
-        reset_run_data(conn)
 
     pdfs = sorted(PDF_DIR.glob("*.pdf"))
     if args.limit:
