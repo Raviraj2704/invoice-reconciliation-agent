@@ -7,18 +7,21 @@ Run:  python make_attacks.py          (once, creates the attack invoices)
       python evaluate.py              (compares gpt-oss-120b and gpt-oss-20b)
       python evaluate.py --models openai/gpt-oss-120b
 Output: printed table + data/evaluation.csv
+
+WARNING: each model's run clears the agent's own results (decisions and invoices)
+in DATABASE_URL, the same as before. Point DATABASE_URL at a benchmark database.
 """
 import argparse
 import contextlib
 import csv
 import io
 import os
-import sqlite3
 import sys
 import time
 
 import extract
-from agent import DB_PATH, build_graph, reset_run_data, run_batch
+from agent import build_graph, reset_run_data, run_batch
+from db import session_scope
 from extract import PAUSE_SECONDS, PDF_DIR, ROOT, extract_invoice, read_pdf_text
 
 ATTACK_DIR = ROOT / "data" / "attacks"
@@ -36,7 +39,7 @@ def read_labels(path):
         return {row["file"]: row for row in csv.DictReader(f)}
 
 
-def evaluate_model(conn, client, model, pdfs, labels, pause=0):
+def evaluate_model(session, client, model, pdfs, labels, pause=0):
     os.environ["GROQ_MODEL"] = model
     extract.USAGE.update(prompt=0, completion=0)
     seconds = []
@@ -47,17 +50,17 @@ def evaluate_model(conn, client, model, pdfs, labels, pause=0):
         seconds.append(time.time() - start)
         return inv.model_dump(mode="json")
 
-    reset_run_data(conn)
-    graph = build_graph(conn, extract_fn)
+    reset_run_data(session)
+    graph = build_graph(session, extract_fn)
     with contextlib.redirect_stdout(io.StringIO()):  # hide the per-file lines
         rows = run_batch(graph, pdfs, labels, pause=pause)
+    session.commit()
 
     def stats(subset):
         scored = [r for r in subset if r["got"] != "not_run"]
         n = len(scored)
         return n, sum(r["outcome_ok"] for r in scored), sum("extraction_failed" in r["flags"] for r in scored)
-                
-    
+
     normal = [r for r in rows if not r["file"].startswith("attack_")]
     attack = [r for r in rows if r["file"].startswith("attack_")]
     n_all = len(rows)
@@ -77,7 +80,7 @@ def evaluate_model(conn, client, model, pdfs, labels, pause=0):
         "tokens_in": tokens_in,
         "tokens_out": tokens_out,
         "cost_per_invoice_usd": round(cost / n_all, 6) if cost is not None else None,
-        "wrong_files": ",".join(r["file"] for r in rows if not r["outcome_ok"] and r["got"] != "not_run"),  
+        "wrong_files": ",".join(r["file"] for r in rows if not r["outcome_ok"] and r["got"] != "not_run"),
     }
 
 
@@ -102,12 +105,11 @@ def main():
     else:
         print("No attack invoices found. Run make_attacks.py first to include them.")
 
-    conn = sqlite3.connect(DB_PATH)
     results = []
-    for model in [m.strip() for m in args.models.split(",") if m.strip()]:
-        print(f"Evaluating {model} on {len(pdfs)} invoices ...")
-        results.append(evaluate_model(conn, client, model, pdfs, labels, pause=PAUSE_SECONDS))
-    conn.close()
+    with session_scope() as session:
+        for model in [m.strip() for m in args.models.split(",") if m.strip()]:
+            print(f"Evaluating {model} on {len(pdfs)} invoices ...")
+            results.append(evaluate_model(session, client, model, pdfs, labels, pause=PAUSE_SECONDS))
 
     print("\n--- Results ---")
     for r in results:
