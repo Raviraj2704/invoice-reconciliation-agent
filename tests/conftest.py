@@ -1,3 +1,20 @@
+import os
+
+import pytest
+from dotenv import dotenv_values
+from pathlib import Path
+
+_env = dotenv_values(Path(__file__).parent.parent / ".env")
+_main_url = _env.get("DATABASE_URL")
+_test_url = _env.get("TEST_DATABASE_URL")
+
+if not _test_url:
+    raise RuntimeError("TEST_DATABASE_URL is missing from .env. Tests will not run against the main database.")
+if _test_url == _main_url:
+    raise RuntimeError("TEST_DATABASE_URL must be a different database from DATABASE_URL. Stopping to protect your data.")
+
+os.environ["DATABASE_URL"] = _test_url
+
 import sqlite3
 import sys
 from pathlib import Path
