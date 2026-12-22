@@ -92,7 +92,7 @@ def main():
     load_dotenv(ROOT / ".env")
     if not os.getenv("GROQ_API_KEY"):
         sys.exit("GROQ_API_KEY not found in .env")
-    client = Groq(api_key=os.environ["GROQ_API_KEY"])
+    client = Groq(api_key=os.environ["GROQ_API_KEY"], max_retries=0)
 
     labels = read_labels(ROOT / "data" / "labels.csv")
     pdfs = sorted(PDF_DIR.glob("*.pdf"))

@@ -164,9 +164,15 @@ def run_batch(graph, pdfs, labels, pause=0, max_attempts=3):
             try:
                 final = graph.invoke({"pdf": str(pdf)})
                 break
-            except Exception as err:  # API limit or network error: wait, then try again
+            except Exception as err:
+                message = str(err)
+                if "requests per day" in message:
+                    raise SystemExit(
+                        "Daily request limit reached for this model. "
+                        "Stop here and rerun after the limit resets."
+                    )
                 print(f"  retry {attempt}/{max_attempts} for {pdf.name}: {type(err).__name__}")
-                time.sleep(20 * attempt)
+                time.sleep(20 * attempt)  
 
         label = labels[pdf.name]
         if final is None:
