@@ -2,11 +2,8 @@
 import io
 
 import pytest
-from fastapi.testclient import TestClient
 from reportlab.lib.pagesizes import A4
 from reportlab.pdfgen import canvas
-
-import review_app
 
 
 @pytest.fixture
@@ -19,7 +16,7 @@ def sample_pdf():
     c.drawString(500, 750, "INVOICE")
     c.setFont("Helvetica", 11)
     c.drawString(50, 700, "Invoice No: TST-001")
-    c.drawString(50, 680, "PO Number: PO-1")
+    c.drawString(50, 680, "PO Number: PO-1001")
     c.drawString(50, 660, "Date: 2026-09-10")
     c.drawString(50, 600, "Mouse")
     c.drawRightString(300, 600, "10")
@@ -36,70 +33,66 @@ def sample_pdf():
     return buf
 
 
-@pytest.fixture
-def client_with_db(session, monkeypatch):
-    """Test client wired to the seeded Neon test branch.
-
-    The `session` fixture from conftest.py has already reset and seeded the test
-    database (vendor 'Acme Supplies', PO-1001). The app opens its own sessions
-    through db.get_session, which reads the same test URL.
-    """
-    monkeypatch.setattr(review_app, "get_client", lambda: None)
-    monkeypatch.setattr(review_app, "REVIEW_PASSWORD", None)
-    return TestClient(review_app.app)
-
-
-def test_upload_page_loads(client_with_db):
-    """Upload page should load and show the form."""
-    r = client_with_db.get("/upload-page")
-    assert r.status_code == 200
-    assert "Drag a PDF here" in r.text
-
-
-def test_upload_pdf_shows_decision(client_with_db, sample_pdf, monkeypatch):
-    """Uploading a PDF should show the agent's decision."""
+def fake_extract(client, text):
+    """Stands in for the LLM: returns a fixed invoice, so no Groq calls are made."""
     from extract import InvoiceData
+    inv = InvoiceData(
+        invoice_number="TST-001",
+        vendor="Acme Supplies",
+        po_number="PO-1001",
+        invoice_date="2026-09-10",
+        lines=[{"item": "Mouse", "quantity": 10, "unit_price": 500.0}],
+        subtotal=5000.0,
+        tax=900.0,
+        total=5900.0,
+    )
+    return inv, 1
 
-    def fake_extract(client, text):
-        inv = InvoiceData(
-            invoice_number="TST-001",
-            vendor="Acme Supplies",
-            po_number="PO-1001",
-            invoice_date="2026-09-10",
-            lines=[{"item": "Mouse", "quantity": 10, "unit_price": 500.0}],
-            subtotal=5000.0,
-            tax=900.0,
-            total=5900.0,
-        )
-        return inv, 1
 
-    # review_app imports extract_invoice inside the upload handler, so patching the
-    # source module is enough.
+@pytest.fixture
+def upload_as_reviewer(signed_in, monkeypatch):
+    # review_app imports extract_invoice inside the upload handler, so patching the source module works.
     monkeypatch.setattr("extract.extract_invoice", fake_extract)
+    return signed_in
 
-    r = client_with_db.post(
-        "/upload",
-        files={"file": ("invoice.pdf", sample_pdf, "application/pdf")},
+
+def test_upload_page_loads(signed_in):
+    r = signed_in("reviewer.one").get("/upload-page")
+    assert r.status_code == 200
+    assert "Drop a PDF here" in r.text
+
+
+def test_upload_pdf_shows_decision(upload_as_reviewer, sample_pdf):
+    r = upload_as_reviewer("reviewer.one").post(
+        "/upload", files={"file": ("invoice.pdf", sample_pdf, "application/pdf")},
     )
     assert r.status_code == 200
     assert "Upload Error" not in r.text
-    assert "Agent decision" in r.text
     assert "TST-001" in r.text
-    assert "approve" in r.text or "review" in r.text
+    assert "Agent assessment" in r.text
 
 
-def test_upload_non_pdf_is_rejected(client_with_db):
-    """Uploading a non-PDF should show an error."""
-    r = client_with_db.post(
-        "/upload",
-        files={"file": ("data.txt", io.BytesIO(b"not a pdf"), "text/plain")},
+def test_upload_non_pdf_is_rejected(signed_in):
+    r = signed_in("reviewer.one").post(
+        "/upload", files={"file": ("data.txt", io.BytesIO(b"not a pdf"), "text/plain")},
     )
-    assert r.status_code == 200
+    assert r.status_code == 400
     assert "PDF file only" in r.text
 
 
-def test_upload_requires_login_when_password_is_set(client_with_db, monkeypatch):
-    """Upload page should require login if password is set."""
-    monkeypatch.setattr(review_app, "REVIEW_PASSWORD", "secret")
-    assert client_with_db.get("/upload-page").status_code == 401
-    assert client_with_db.get("/upload-page", auth=("reviewer", "secret")).status_code == 200  
+def test_upload_requires_sign_in(anon_client, sample_pdf):
+    r = anon_client.post("/upload", files={"file": ("invoice.pdf", sample_pdf, "application/pdf")},
+                         follow_redirects=False)
+    assert r.status_code == 303 and r.headers["location"] == "/login"
+
+
+def test_uploader_is_recorded_and_cannot_decide_the_invoice(upload_as_reviewer, sample_pdf, query):
+    one = upload_as_reviewer("reviewer.one")
+    one.post("/upload", files={"file": ("invoice.pdf", sample_pdf, "application/pdf")})
+
+    uploader = query("SELECT uploaded_by_user_id FROM invoices WHERE invoice_number = 'TST-001'")
+    assert uploader[0] == 1
+
+    decision = query("SELECT id FROM decisions WHERE decided_by = 'pending_human' ORDER BY id DESC LIMIT 1")
+    r = one.post(f"/decide/{decision[0]}", data={"action": "approve"}, follow_redirects=False)
+    assert r.status_code == 403

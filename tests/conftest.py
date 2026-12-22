@@ -27,9 +27,20 @@ if _test_url == _main_url:
 # Set before any test module imports db.py, so the app code also uses the test branch.
 os.environ["DATABASE_URL"] = _test_url
 
+from auth import hash_password  # noqa: E402  (after the guard on purpose)
+
+TEST_PASSWORD = "test-password-123456"  # test accounts only
+_TEST_HASH = hash_password(TEST_PASSWORD)
+
+SEED_USERS = [
+    (1, "reviewer.one", "Reviewer One", "reviewer"),
+    (2, "reviewer.two", "Reviewer Two", "reviewer"),
+    (3, "admin.ops", "Admin Ops", "admin"),
+]
+
 TABLES = [
     "audit_log", "decisions", "invoice_lines", "invoices", "receipt_lines",
-    "delivery_receipts", "po_lines", "purchase_orders", "vendors",
+    "delivery_receipts", "po_lines", "purchase_orders", "vendors", "users",
 ]
 
 engine = create_engine(_test_url, pool_pre_ping=True)
@@ -37,7 +48,12 @@ TestSession = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
 
 
 def _seed(session):
-    """The same hand-made data the old SQLite fixture used, with explicit ids."""
+    """Hand-made data with explicit ids, so tests can refer to them."""
+    for uid, username, name, role in SEED_USERS:
+        session.execute(text(
+            "INSERT INTO users (id, username, full_name, password_hash, role) "
+            "VALUES (:id, :u, :n, :h, :r)"
+        ), {"id": uid, "u": username, "n": name, "h": _TEST_HASH, "r": role})
     session.execute(text(
         "INSERT INTO vendors (id, name, email) VALUES "
         "(1, 'Acme Supplies', 'ap@acme.example'), (2, 'Beta Traders', 'ap@beta.example')"
@@ -62,7 +78,6 @@ def _seed(session):
         "VALUES (1, 'INV-OLD', 1, 'PO-1001', '2026-08-10', 90, 590, 'previously_processed')"
     ))
     # Explicit ids leave each sequence behind, so move it past the seeded rows.
-    # Otherwise the next insert the app makes would collide with id 1.
     for table in TABLES:
         session.execute(text(
             f"SELECT setval(pg_get_serial_sequence('{table}', 'id'), "
@@ -91,6 +106,15 @@ def session():
 
 
 @pytest.fixture
+def query(session):
+    """Read the committed state of the test database. Commits first, so nothing stale is read."""
+    def _run(sql, **params):
+        session.commit()
+        return session.execute(text(sql), params).first()
+    return _run
+
+
+@pytest.fixture
 def make_invoice():
     def _make(**overrides):
         inv = {
@@ -102,6 +126,38 @@ def make_invoice():
         inv.update(overrides)
         return inv
     return _make
+
+
+@pytest.fixture
+def anon_client(session, monkeypatch):
+    """The review app with no one signed in. The Groq client is stubbed out."""
+    import review_app
+    from fastapi.testclient import TestClient
+    monkeypatch.setattr(review_app, "get_client", lambda: None)
+    return TestClient(review_app.app)
+
+
+@pytest.fixture
+def signed_in(anon_client):
+    """Returns a function that signs in a seeded account and gives back its own client."""
+    def _make(username):
+        import review_app
+        from fastapi.testclient import TestClient
+        c = TestClient(review_app.app)
+        r = c.post("/login", data={"username": username, "password": TEST_PASSWORD}, follow_redirects=False)
+        assert r.status_code == 303, f"sign-in failed for {username}: {r.status_code}"
+        return c
+    return _make
+
+
+@pytest.fixture
+def pending_id(session, make_invoice):
+    """One invoice the agent sends to a human: 5 mice at 700 against a PO price of 500."""
+    import agent
+    inv = make_invoice(lines=[{"item": "Mouse", "quantity": 5, "unit_price": 700.0}])
+    agent.build_graph(session, lambda p: inv).invoke({"pdf": "invoice_01.pdf"})
+    session.commit()
+    return session.execute(text("SELECT id FROM decisions WHERE decided_by = 'pending_human'")).scalar_one()
 
 
 @pytest.fixture(autouse=True)

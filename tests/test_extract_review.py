@@ -2,13 +2,10 @@ import json
 from types import SimpleNamespace as NS
 
 import pytest
-from fastapi.testclient import TestClient
 from pydantic import ValidationError
 from sqlalchemy import text
 
-import agent
 import extract
-import review_app
 from vendor_email import draft_vendor_email
 
 GOOD = {
@@ -29,12 +26,6 @@ def fake_client(replies):
         return NS(choices=[NS(message=NS(content=reply))], usage=NS(prompt_tokens=10, completion_tokens=5))
 
     return NS(chat=NS(completions=NS(create=create)))
-
-
-def db_value(session, sql, **params):
-    """Read the committed state of the test database. Commits first so no stale transaction is reused."""
-    session.commit()
-    return session.execute(text(sql), params).first()
 
 
 # ---------- extraction ----------
@@ -92,74 +83,55 @@ def test_email_falls_back_when_llm_fails(reply):
     assert e["source"] == "template"
 
 
-# ---------- review web app (runs on the Neon test branch) ----------
+# ---------- review screen (signed in, on the Neon test branch) ----------
 
-@pytest.fixture
-def client(session, make_invoice, monkeypatch):
-    monkeypatch.setattr(review_app, "get_client", lambda: None)
-    monkeypatch.setattr(review_app, "REVIEW_PASSWORD", None)
-    # one invoice waiting for a human: 5 mice at 700 against a PO price of 500
-    inv = make_invoice(lines=[{"item": "Mouse", "quantity": 5, "unit_price": 700.0}])
-    agent.build_graph(session, lambda p: inv).invoke({"pdf": "invoice_01.pdf"})
-    session.commit()
-    return TestClient(review_app.app)
-
-
-def pending_id(session):
-    return db_value(session, "SELECT id FROM decisions WHERE decided_by = 'pending_human'")[0]
-
-
-def test_queue_lists_waiting_invoice(client):
-    page = client.get("/")
+def test_queue_lists_waiting_invoice(signed_in, pending_id):
+    page = signed_in("reviewer.one").get("/")
     assert page.status_code == 200 and "INV-NEW" in page.text and "wrong_amount" in page.text
 
 
-def test_hostile_text_is_escaped(client, session):
+def test_pages_require_sign_in(anon_client):
+    for path in ("/", "/upload-page", f"/review/1"):
+        r = anon_client.get(path, follow_redirects=False)
+        assert r.status_code == 303 and r.headers["location"] == "/login", path
+    assert anon_client.get("/health").status_code == 200  # health check stays open
+
+
+def test_hostile_text_is_escaped(signed_in, session, pending_id):
     session.execute(text("UPDATE decisions SET explanation = :e"), {"e": "<script>alert(1)</script>"})
     session.commit()
-    page = client.get(f"/review/{pending_id(session)}").text
+    page = signed_in("reviewer.one").get(f"/review/{pending_id}").text
     assert "<script>alert(1)</script>" not in page and "&lt;script&gt;" in page
 
 
-def test_draft_email_is_shown_on_the_review_page(client, session):
-    page = client.post(f"/draft/{pending_id(session)}", follow_redirects=True)
-    assert page.status_code == 200 and "Draft vendor email" in page.text and "Subject:" in page.text
+def test_draft_email_is_shown_on_the_review_page(signed_in, pending_id):
+    page = signed_in("reviewer.one").post(f"/draft/{pending_id}", follow_redirects=True)
+    assert page.status_code == 200 and "Vendor email draft" in page.text and "Subject:" in page.text
 
 
-def test_human_can_approve_once_only(client, session):
-    did = pending_id(session)
-    ok = client.post(f"/decide/{did}", data={"action": "approve", "reviewer": "Ravi", "note": "Confirmed"},
-                     follow_redirects=False)
+def test_reviewer_approves_once_and_the_decision_is_attributed(signed_in, pending_id, query):
+    c = signed_in("reviewer.one")
+    ok = c.post(f"/decide/{pending_id}", data={"action": "approve", "note": "Confirmed"}, follow_redirects=False)
     assert ok.status_code == 303
-    row = db_value(session, "SELECT outcome, decided_by FROM decisions WHERE id = :id", id=did)
-    assert tuple(row) == ("approve", "Ravi")
-    again = client.post(f"/decide/{did}", data={"action": "reject", "reviewer": "Other"})
+    row = query("SELECT outcome, decided_by, decided_by_user_id FROM decisions WHERE id = :id", id=pending_id)
+    assert tuple(row) == ("approve", "Reviewer One", 1)
+    again = c.post(f"/decide/{pending_id}", data={"action": "reject"}, follow_redirects=False)
     assert again.status_code == 409
 
 
-@pytest.mark.parametrize("data", [
-    {"action": "hack", "reviewer": "Ravi"},
-    {"action": "approve", "reviewer": "   "},
-])
-def test_bad_decisions_are_refused(client, session, data):
-    assert client.post(f"/decide/{pending_id(session)}", data=data).status_code == 400
+def test_unknown_action_is_refused(signed_in, pending_id):
+    r = signed_in("reviewer.one").post(f"/decide/{pending_id}", data={"action": "hack"}, follow_redirects=False)
+    assert r.status_code == 400
 
 
-def test_unknown_decision_is_404(client):
-    assert client.get("/review/99999").status_code == 404
+def test_unknown_decision_is_404(signed_in):
+    assert signed_in("reviewer.one").get("/review/99999").status_code == 404
 
 
-def test_cross_site_post_is_blocked(client, session):
-    did = pending_id(session)
-    data = {"action": "approve", "reviewer": "Ravi"}
-    assert client.post(f"/decide/{did}", data=data, headers={"origin": "http://evil.example"}).status_code == 403
-    assert client.post(f"/decide/{did}", data=data, headers={"origin": "http://testserver"},
-                       follow_redirects=False).status_code == 303
-
-
-def test_login_is_required_when_a_password_is_set(client, monkeypatch):
-    monkeypatch.setattr(review_app, "REVIEW_PASSWORD", "secret")
-    assert client.get("/").status_code == 401
-    assert client.get("/", auth=("reviewer", "wrong")).status_code == 401
-    assert client.get("/", auth=("reviewer", "secret")).status_code == 200
-    assert client.get("/health").status_code == 200  # health check stays open
+def test_cross_site_post_is_blocked(signed_in, pending_id):
+    c = signed_in("reviewer.one")
+    data = {"action": "approve"}
+    assert c.post(f"/decide/{pending_id}", data=data, headers={"origin": "http://evil.example"},
+                  follow_redirects=False).status_code == 403
+    assert c.post(f"/decide/{pending_id}", data=data, headers={"origin": "http://testserver"},
+                  follow_redirects=False).status_code == 303
