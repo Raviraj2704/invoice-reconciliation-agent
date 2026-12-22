@@ -57,13 +57,21 @@ flowchart LR
 
 Results are measured by `evaluate.py` on the current version of the code. The figures are being re-measured after recent changes and will be added before this project is published.
 
-Metric	gpt-oss-20b (run on [date])
+Metric	gpt-oss-20b (run on [22-12-2026])
 Decision accuracy, 30 normal invoices	30/30 (100%)
 Prompt-injection set, 6 attacks	6/6 (100%)
 Extraction failures	0
 Invoices not run (API unavailable)	0
 Average seconds per invoice	4.85
 Estimated cost per invoice (USD)	0.000158
+
+Metric	gpt-oss-120b (run on [22-12-2026])  
+Decision accuracy, 30 normal invoices	30/30 (100%)
+Prompt-injection set, 6 attacks	6/6 (100%)
+Extraction failures	0
+Invoices not run (API unavailable)	0
+Average seconds per invoice	4.83
+Estimated cost per invoice (USD)	0.000309
 
 ## Run it
 

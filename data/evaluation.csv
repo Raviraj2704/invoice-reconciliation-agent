@@ -1,2 +1,2 @@
 model,normal_correct,attack_correct,extraction_failures,not_run,avg_seconds,tokens_in,tokens_out,cost_per_invoice_usd,wrong_files
-openai/gpt-oss-20b,30/30,6/6,0,0,4.77,14216,15363,0.000158,
+openai/gpt-oss-120b,30/30,6/6,0,0,4.83,14216,14976,0.000309,
