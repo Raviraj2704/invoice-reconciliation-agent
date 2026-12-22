@@ -1,9 +1,11 @@
-"""Database connection for the invoice agent (PostgreSQL).
+"""Database connection for the invoice agent (PostgreSQL on Neon).
 
-Set DATABASE_URL in .env, for example:
-    DATABASE_URL=postgresql+psycopg://invoice:invoice_dev@localhost:5432/invoice_agent
+.env settings:
+    DATABASE_URL=postgresql+psycopg://...        the application database
+    TEST_DATABASE_URL=postgresql+psycopg://...   a separate Neon branch, used only by pytest
 """
 import os
+from contextlib import contextmanager
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -20,13 +22,24 @@ engine = create_engine(DATABASE_URL, pool_pre_ping=True)
 SessionLocal = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
 
 
-def get_session():
-    """FastAPI dependency: one session per request, always closed afterwards."""
+@contextmanager
+def session_scope():
+    """Use for one unit of work: commits if the block succeeds, rolls back if it fails, always closes."""
     session = SessionLocal()
     try:
         yield session
+        session.commit()
+    except Exception:
+        session.rollback()
+        raise
     finally:
         session.close()
+
+
+def get_session():
+    """FastAPI dependency: one transaction per request."""
+    with session_scope() as session:
+        yield session
 
 
 if __name__ == "__main__":

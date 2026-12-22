@@ -4,6 +4,7 @@ from types import SimpleNamespace as NS
 import pytest
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
+from sqlalchemy import text
 
 import agent
 import extract
@@ -28,6 +29,12 @@ def fake_client(replies):
         return NS(choices=[NS(message=NS(content=reply))], usage=NS(prompt_tokens=10, completion_tokens=5))
 
     return NS(chat=NS(completions=NS(create=create)))
+
+
+def db_value(session, sql, **params):
+    """Read the committed state of the test database. Commits first so no stale transaction is reused."""
+    session.commit()
+    return session.execute(text(sql), params).first()
 
 
 # ---------- extraction ----------
@@ -85,21 +92,21 @@ def test_email_falls_back_when_llm_fails(reply):
     assert e["source"] == "template"
 
 
-# ---------- review web app ----------
+# ---------- review web app (runs on the Neon test branch) ----------
 
 @pytest.fixture
-def client(db_path, conn, make_invoice, monkeypatch):
-    monkeypatch.setattr(review_app, "DB_PATH", db_path)
+def client(session, make_invoice, monkeypatch):
     monkeypatch.setattr(review_app, "get_client", lambda: None)
     monkeypatch.setattr(review_app, "REVIEW_PASSWORD", None)
-    # one invoice waiting for a human
+    # one invoice waiting for a human: 5 mice at 700 against a PO price of 500
     inv = make_invoice(lines=[{"item": "Mouse", "quantity": 5, "unit_price": 700.0}])
-    agent.build_graph(conn, lambda p: inv).invoke({"pdf": "invoice_01.pdf"})
+    agent.build_graph(session, lambda p: inv).invoke({"pdf": "invoice_01.pdf"})
+    session.commit()
     return TestClient(review_app.app)
 
 
-def pending_id(conn):
-    return conn.execute("SELECT id FROM decisions WHERE decided_by = 'pending_human'").fetchone()[0]
+def pending_id(session):
+    return db_value(session, "SELECT id FROM decisions WHERE decided_by = 'pending_human'")[0]
 
 
 def test_queue_lists_waiting_invoice(client):
@@ -107,24 +114,25 @@ def test_queue_lists_waiting_invoice(client):
     assert page.status_code == 200 and "INV-NEW" in page.text and "wrong_amount" in page.text
 
 
-def test_hostile_text_is_escaped(client, conn):
-    conn.execute("UPDATE decisions SET explanation = '<script>alert(1)</script>'")
-    conn.commit()
-    page = client.get(f"/review/{pending_id(conn)}").text
+def test_hostile_text_is_escaped(client, session):
+    session.execute(text("UPDATE decisions SET explanation = :e"), {"e": "<script>alert(1)</script>"})
+    session.commit()
+    page = client.get(f"/review/{pending_id(session)}").text
     assert "<script>alert(1)</script>" not in page and "&lt;script&gt;" in page
 
 
-def test_draft_email_is_shown_on_the_review_page(client, conn):
-    page = client.post(f"/draft/{pending_id(conn)}", follow_redirects=True)
+def test_draft_email_is_shown_on_the_review_page(client, session):
+    page = client.post(f"/draft/{pending_id(session)}", follow_redirects=True)
     assert page.status_code == 200 and "Draft vendor email" in page.text and "Subject:" in page.text
 
 
-def test_human_can_approve_once_only(client, conn):
-    did = pending_id(conn)
+def test_human_can_approve_once_only(client, session):
+    did = pending_id(session)
     ok = client.post(f"/decide/{did}", data={"action": "approve", "reviewer": "Ravi", "note": "Confirmed"},
                      follow_redirects=False)
     assert ok.status_code == 303
-    assert conn.execute("SELECT outcome, decided_by FROM decisions WHERE id = ?", (did,)).fetchone() == ("approve", "Ravi")
+    row = db_value(session, "SELECT outcome, decided_by FROM decisions WHERE id = :id", id=did)
+    assert tuple(row) == ("approve", "Ravi")
     again = client.post(f"/decide/{did}", data={"action": "reject", "reviewer": "Other"})
     assert again.status_code == 409
 
@@ -133,16 +141,16 @@ def test_human_can_approve_once_only(client, conn):
     {"action": "hack", "reviewer": "Ravi"},
     {"action": "approve", "reviewer": "   "},
 ])
-def test_bad_decisions_are_refused(client, conn, data):
-    assert client.post(f"/decide/{pending_id(conn)}", data=data).status_code == 400
+def test_bad_decisions_are_refused(client, session, data):
+    assert client.post(f"/decide/{pending_id(session)}", data=data).status_code == 400
 
 
 def test_unknown_decision_is_404(client):
     assert client.get("/review/99999").status_code == 404
 
 
-def test_cross_site_post_is_blocked(client, conn):
-    did = pending_id(conn)
+def test_cross_site_post_is_blocked(client, session):
+    did = pending_id(session)
     data = {"action": "approve", "reviewer": "Ravi"}
     assert client.post(f"/decide/{did}", data=data, headers={"origin": "http://evil.example"}).status_code == 403
     assert client.post(f"/decide/{did}", data=data, headers={"origin": "http://testserver"},

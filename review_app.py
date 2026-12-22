@@ -3,30 +3,29 @@
 Run:   python review_app.py
 Open:  http://127.0.0.1:8000
 
-Local use only: there is no login, so do not expose this to the internet as it is.
+Login: set REVIEW_PASSWORD in .env. Without it the screen is open, so use it only on your own machine.
 All invoice text comes from untrusted PDFs, so everything is HTML-escaped before display.
 """
 import html
 import json
 import os
 import secrets
-import sqlite3
+import tempfile
+from pathlib import Path
 from urllib.parse import urlparse
 
-
 from dotenv import load_dotenv
-from fastapi import Depends, FastAPI, Form, HTTPException, Request
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import HTMLResponse, RedirectResponse
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
-from fastapi import UploadFile, File
-from pathlib import Path
-import tempfile
+from sqlalchemy import text
+from sqlalchemy.orm import Session
 
+from db import get_session
 from extract import ROOT
 from vendor_email import draft_vendor_email
 
 load_dotenv(ROOT / ".env")
-DB_PATH = ROOT / "invoice_agent.db"
 
 # Login: set REVIEW_PASSWORD in .env to require HTTP Basic login (username REVIEW_USER, default "reviewer").
 # With APP_ENV=production the app refuses to start without a password.
@@ -92,12 +91,6 @@ def money(x):
     return "-" if x is None else f"Rs. {x:,.2f}"
 
 
-def db():
-    conn = sqlite3.connect(DB_PATH)
-    conn.row_factory = sqlite3.Row
-    return conn
-
-
 def page(title, body):
     return HTMLResponse(
         f"<!doctype html><html><head><meta charset='utf-8'>"
@@ -117,8 +110,9 @@ def get_client():
     from groq import Groq
     return Groq(api_key=key)
 
+
 @app.post("/upload", response_class=HTMLResponse, dependencies=AUTH)
-async def upload_invoice(file: UploadFile = File(...)):
+async def upload_invoice(file: UploadFile = File(...), session: Session = Depends(get_session)):
     if not file.filename.lower().endswith(".pdf"):
         return page("Upload", "<div class='card'><h2>Error</h2>Upload a PDF file only.</div><a href='/'>Back</a>")
 
@@ -140,15 +134,13 @@ async def upload_invoice(file: UploadFile = File(...)):
         if not pages:
             raise ValueError("No readable text found in PDF.")
 
-        conn = db()
         results = []
-
         for idx, page_text in enumerate(pages, start=1):
             source_name = f"{file.filename}#p{idx}" if len(pages) > 1 else file.filename
             try:
                 inv, _ = extract_invoice(client, page_text)
                 inv_dict = inv.model_dump(mode="json")
-                match_result = match_invoice(conn, inv_dict)
+                match_result = match_invoice(session, inv_dict)
                 outcome = match_result["outcome"]
                 decided_by = "pending_human" if outcome == "review" else "agent"
                 state = {
@@ -157,8 +149,7 @@ async def upload_invoice(file: UploadFile = File(...)):
                     "flags": match_result["flags"],
                     "explanation": match_result["explanation"],
                 }
-                record(conn, state, outcome, decided_by)
-                decision_id = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+                decision_id = record(session, state, outcome, decided_by)
                 results.append({
                     "decision_id": decision_id,
                     "inv": inv_dict,
@@ -173,8 +164,7 @@ async def upload_invoice(file: UploadFile = File(...)):
                     "flags": ["extraction_failed"],
                     "explanation": f"Could not extract page {idx}: {page_err}",
                 }
-                record(conn, state, "review", "pending_human")
-                decision_id = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+                decision_id = record(session, state, "review", "pending_human")
                 results.append({
                     "decision_id": decision_id,
                     "inv": {"invoice_number": f"Page {idx}", "vendor": "-", "po_number": "-", "total": None},
@@ -187,14 +177,14 @@ async def upload_invoice(file: UploadFile = File(...)):
         if len(results) == 1:
             r = results[0]
             inv_dict = r["inv"]
-            vrow = conn.execute("SELECT email FROM vendors WHERE name = ?", (inv_dict["vendor"],)).fetchone()
+            vrow = session.execute(
+                text("SELECT email FROM vendors WHERE name = :name"), {"name": inv_dict["vendor"]}
+            ).mappings().first()
             vendor_email = vrow["email"] if vrow else ""
             email_draft = draft_vendor_email(
                 client, inv_dict["vendor"], vendor_email, inv_dict["invoice_number"],
                 inv_dict["po_number"], r["explanation"]
             )
-            conn.close()
-
             body = (
                 f"<a href='/'>&larr; Back to queue</a>"
                 f"<h1>Invoice {esc(inv_dict['invoice_number'])}</h1>"
@@ -214,8 +204,6 @@ async def upload_invoice(file: UploadFile = File(...)):
                 f"<small>Source: {esc(email_draft.get('source'))}</small></div>"
             )
             return page(f"Invoice {inv_dict['invoice_number']}", body)
-
-        conn.close()
 
         # Multi-page batch upload: show summary counts + table
         approved = sum(1 for r in results if r["outcome"] == "approve")
@@ -293,14 +281,17 @@ def health():
 
 
 @app.get("/", response_class=HTMLResponse, dependencies=AUTH)
-def home():
-    conn = db()
-    pending = conn.execute(DECISION_SQL + " WHERE d.decided_by = 'pending_human' ORDER BY d.id").fetchall()
-    stats = conn.execute(
-        "SELECT SUM(decided_by='agent' AND outcome='approve'), SUM(decided_by='agent' AND outcome='reject'), "
-        "SUM(decided_by NOT IN ('agent','pending_human')) FROM decisions"
-    ).fetchone()
-    auto_ok, auto_reject, by_humans = (s or 0 for s in stats)
+def home(session: Session = Depends(get_session)):
+    pending = session.execute(
+        text(DECISION_SQL + " WHERE d.decided_by = 'pending_human' ORDER BY d.id")
+    ).mappings().all()
+    # COUNT ... FILTER works in PostgreSQL; SUM over boolean expressions does not.
+    stats = session.execute(text(
+        "SELECT COUNT(*) FILTER (WHERE decided_by = 'agent' AND outcome = 'approve') AS auto_ok, "
+        "COUNT(*) FILTER (WHERE decided_by = 'agent' AND outcome = 'reject') AS auto_reject, "
+        "COUNT(*) FILTER (WHERE decided_by NOT IN ('agent', 'pending_human')) AS by_humans "
+        "FROM decisions"
+    )).mappings().one()
 
     rows = "".join(
         f"<tr><td><a href='/review/{d['id']}'>{esc(d['invoice_number'])}</a></td><td>{esc(d['vendor'])}</td>"
@@ -310,27 +301,31 @@ def home():
 
     body = (
         "<h1>Invoice review queue</h1>"
-        f"<div class='stats'><span>Auto-approved: {auto_ok}</span><span>Auto-rejected: {auto_reject}</span>"
-        f"<span>Decided by humans: {by_humans}</span><span>Waiting: {len(pending)}</span></div>"
+        f"<div class='stats'><span>Auto-approved: {stats['auto_ok']}</span>"
+        f"<span>Auto-rejected: {stats['auto_reject']}</span>"
+        f"<span>Decided by humans: {stats['by_humans']}</span>"
+        f"<span>Waiting: {len(pending)}</span></div>"
         "<table><tr><th>Invoice</th><th>Vendor</th><th>Total</th><th>Flags</th></tr>" + rows + "</table>"
-         "<a href='/upload-page' style='background: #16a34a; color: white; padding: 8px 14px; border-radius: 6px; text-decoration: none; display: inline-block; margin-bottom: 16px;'>Upload new invoice</a>"
+        "<a href='/upload-page' style='background: #16a34a; color: white; padding: 8px 14px; "
+        "border-radius: 6px; text-decoration: none; display: inline-block; margin-bottom: 16px;'>Upload new invoice</a>"
     )
     return page("Invoice review queue", body)
 
 
 @app.get("/review/{decision_id}", response_class=HTMLResponse, dependencies=AUTH)
-def review(decision_id: int):
-    conn = db()
-    d = conn.execute(DECISION_SQL + " WHERE d.id = ?", (decision_id,)).fetchone()
+def review(decision_id: int, session: Session = Depends(get_session)):
+    d = session.execute(text(DECISION_SQL + " WHERE d.id = :id"), {"id": decision_id}).mappings().first()
     if d is None:
         raise HTTPException(404, "Decision not found")
-    lines = conn.execute(
-        "SELECT item, quantity, unit_price FROM invoice_lines WHERE invoice_id = ?", (d["invoice_id"],)
-    ).fetchall()
-    draft_row = conn.execute(
-        "SELECT detail FROM audit_log WHERE invoice_id = ? AND step = 'email_draft' ORDER BY id DESC LIMIT 1",
-        (d["invoice_id"],),
-    ).fetchone()
+    lines = session.execute(
+        text("SELECT item, quantity, unit_price FROM invoice_lines WHERE invoice_id = :invoice_id"),
+        {"invoice_id": d["invoice_id"]},
+    ).mappings().all()
+    draft_row = session.execute(
+        text("SELECT detail FROM audit_log WHERE invoice_id = :invoice_id AND step = 'email_draft' "
+             "ORDER BY id DESC LIMIT 1"),
+        {"invoice_id": d["invoice_id"]},
+    ).mappings().first()
 
     line_rows = "".join(
         f"<tr><td>{esc(l['item'])}</td><td>{l['quantity']}</td><td>{money(l['unit_price'])}</td>"
@@ -373,25 +368,24 @@ def review(decision_id: int):
 
 
 @app.post("/draft/{decision_id}", dependencies=AUTH)
-def draft(request: Request, decision_id: int):
+def draft(request: Request, decision_id: int, session: Session = Depends(get_session)):
     check_origin(request)
-    conn = db()
-    d = conn.execute(DECISION_SQL + " WHERE d.id = ?", (decision_id,)).fetchone()
+    d = session.execute(text(DECISION_SQL + " WHERE d.id = :id"), {"id": decision_id}).mappings().first()
     if d is None:
         raise HTTPException(404, "Decision not found")
     email = draft_vendor_email(
         get_client(), d["vendor"], d["vendor_email"], d["invoice_number"], d["po_number"], d["explanation"]
     )
-    conn.execute(
-        "INSERT INTO audit_log (invoice_id, step, detail) VALUES (?, 'email_draft', ?)",
-        (d["invoice_id"], json.dumps(email)),
+    session.execute(
+        text("INSERT INTO audit_log (invoice_id, step, detail) VALUES (:invoice_id, 'email_draft', :detail)"),
+        {"invoice_id": d["invoice_id"], "detail": json.dumps(email)},
     )
-    conn.commit()
     return RedirectResponse(f"/review/{decision_id}", status_code=303)
 
 
 @app.post("/decide/{decision_id}", dependencies=AUTH)
-def decide(request: Request, decision_id: int, action: str = Form(...), reviewer: str = Form(...), note: str = Form("")):
+def decide(request: Request, decision_id: int, action: str = Form(...), reviewer: str = Form(...),
+           note: str = Form(""), session: Session = Depends(get_session)):
     check_origin(request)
     if action not in ("approve", "reject"):
         raise HTTPException(400, "Invalid action")
@@ -399,25 +393,30 @@ def decide(request: Request, decision_id: int, action: str = Form(...), reviewer
     if not reviewer:
         raise HTTPException(400, "Reviewer name is required")
 
-    conn = db()
-    d = conn.execute(
-        "SELECT outcome, decided_by, explanation, invoice_id FROM decisions WHERE id = ?", (decision_id,)
-    ).fetchone()
+    d = session.execute(
+        text("SELECT outcome, decided_by, explanation, invoice_id FROM decisions WHERE id = :id"),
+        {"id": decision_id},
+    ).mappings().first()
     if d is None:
         raise HTTPException(404, "Decision not found")
     if d["decided_by"] != "pending_human":
         raise HTTPException(409, "This invoice was already decided")
 
     explanation = d["explanation"] + (f" | Human note ({reviewer}): {note}" if note else "")
-    conn.execute(
-        "UPDATE decisions SET outcome = ?, decided_by = ?, explanation = ? WHERE id = ?",
-        (action, reviewer, explanation, decision_id),
+    # The WHERE clause makes the change atomic: if two reviewers click at once, only one update succeeds.
+    result = session.execute(
+        text("UPDATE decisions SET outcome = :action, decided_by = :reviewer, explanation = :explanation "
+             "WHERE id = :id AND decided_by = 'pending_human'"),
+        {"action": action, "reviewer": reviewer, "explanation": explanation, "id": decision_id},
     )
-    conn.execute(
-        "INSERT INTO audit_log (invoice_id, step, detail) VALUES (?, 'human_decision', ?)",
-        (d["invoice_id"], json.dumps({"agent_outcome": d["outcome"], "human_outcome": action, "reviewer": reviewer})),
+    if result.rowcount != 1:
+        raise HTTPException(409, "This invoice was already decided")
+
+    session.execute(
+        text("INSERT INTO audit_log (invoice_id, step, detail) VALUES (:invoice_id, 'human_decision', :detail)"),
+        {"invoice_id": d["invoice_id"],
+         "detail": json.dumps({"agent_outcome": d["outcome"], "human_outcome": action, "reviewer": reviewer})},
     )
-    conn.commit()
     return RedirectResponse("/", status_code=303)
 
 

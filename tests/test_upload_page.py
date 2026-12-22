@@ -1,11 +1,12 @@
 """Tests for the upload page."""
 import io
-from pathlib import Path
+
 import pytest
 from fastapi.testclient import TestClient
-import review_app
 from reportlab.lib.pagesizes import A4
 from reportlab.pdfgen import canvas
+
+import review_app
 
 
 @pytest.fixture
@@ -36,27 +37,15 @@ def sample_pdf():
 
 
 @pytest.fixture
-def client_with_db(tmp_path, monkeypatch):
-    """Client with a test database."""
-    import sqlite3
-    from generate_data import DB_PATH, ROOT
-    from agent import reset_run_data
-    
-    db_path = tmp_path / "test.db"
-    monkeypatch.setattr(review_app, "DB_PATH", db_path)
+def client_with_db(session, monkeypatch):
+    """Test client wired to the seeded Neon test branch.
+
+    The `session` fixture from conftest.py has already reset and seeded the test
+    database (vendor 'Acme Supplies', PO-1001). The app opens its own sessions
+    through db.get_session, which reads the same test URL.
+    """
     monkeypatch.setattr(review_app, "get_client", lambda: None)
     monkeypatch.setattr(review_app, "REVIEW_PASSWORD", None)
-    
-    c = sqlite3.connect(db_path)
-    c.executescript((ROOT / "schema.sql").read_text(encoding="utf-8"))
-    c.execute("INSERT INTO vendors (id, name, email) VALUES (1, 'Test Vendor', 'test@example.com')")
-    c.execute("INSERT INTO purchase_orders (id, po_number, vendor_id, order_date) VALUES (1, 'PO-1', 1, '2026-09-01')")
-    c.execute("INSERT INTO po_lines (po_id, item, quantity, unit_price) VALUES (1, 'Mouse', 10, 500.0)")
-    c.execute("INSERT INTO delivery_receipts (id, po_id, received_date) VALUES (1, 1, '2026-09-08')")
-    c.execute("INSERT INTO receipt_lines (receipt_id, item, quantity_received) VALUES (1, 'Mouse', 10)")
-    c.commit()
-    c.close()
-    
     return TestClient(review_app.app)
 
 
@@ -69,13 +58,13 @@ def test_upload_page_loads(client_with_db):
 
 def test_upload_pdf_shows_decision(client_with_db, sample_pdf, monkeypatch):
     """Uploading a PDF should show the agent's decision."""
-    # Mock the extraction to avoid needing Groq
+    from extract import InvoiceData
+
     def fake_extract(client, text):
-        from extract import InvoiceData
         inv = InvoiceData(
             invoice_number="TST-001",
-            vendor="Test Vendor",
-            po_number="PO-1",
+            vendor="Acme Supplies",
+            po_number="PO-1001",
             invoice_date="2026-09-10",
             lines=[{"item": "Mouse", "quantity": 10, "unit_price": 500.0}],
             subtotal=5000.0,
@@ -83,14 +72,14 @@ def test_upload_pdf_shows_decision(client_with_db, sample_pdf, monkeypatch):
             total=5900.0,
         )
         return inv, 1
-    
-    # Assuming review_app imports it as `from extract import extract_invoice` or similar.
-    # The safest way is to mock it at its source module.
+
+    # review_app imports extract_invoice inside the upload handler, so patching the
+    # source module is enough.
     monkeypatch.setattr("extract.extract_invoice", fake_extract)
-    
+
     r = client_with_db.post(
         "/upload",
-        files={"file": ("invoice.pdf", sample_pdf, "application/pdf")}
+        files={"file": ("invoice.pdf", sample_pdf, "application/pdf")},
     )
     assert r.status_code == 200
     assert "Upload Error" not in r.text
@@ -98,11 +87,12 @@ def test_upload_pdf_shows_decision(client_with_db, sample_pdf, monkeypatch):
     assert "TST-001" in r.text
     assert "approve" in r.text or "review" in r.text
 
+
 def test_upload_non_pdf_is_rejected(client_with_db):
     """Uploading a non-PDF should show an error."""
     r = client_with_db.post(
         "/upload",
-        files={"file": ("data.txt", io.BytesIO(b"not a pdf"), "text/plain")}
+        files={"file": ("data.txt", io.BytesIO(b"not a pdf"), "text/plain")},
     )
     assert r.status_code == 200
     assert "PDF file only" in r.text
@@ -112,4 +102,4 @@ def test_upload_requires_login_when_password_is_set(client_with_db, monkeypatch)
     """Upload page should require login if password is set."""
     monkeypatch.setattr(review_app, "REVIEW_PASSWORD", "secret")
     assert client_with_db.get("/upload-page").status_code == 401
-    assert client_with_db.get("/upload-page", auth=("reviewer", "secret")).status_code == 200
+    assert client_with_db.get("/upload-page", auth=("reviewer", "secret")).status_code == 200  
