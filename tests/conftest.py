@@ -48,3 +48,9 @@ def make_invoice():
         inv.update(overrides)
         return inv
     return _make
+
+@pytest.fixture(autouse=True)
+def no_api_pacing(monkeypatch):
+    """Tests use fake LLM clients, so skip the real-API wait between calls."""
+    import extract
+    monkeypatch.setattr(extract, "MIN_SECONDS_BETWEEN_CALLS", 0)
